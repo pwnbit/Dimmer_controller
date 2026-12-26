@@ -11,7 +11,7 @@ import dimmer
 # PySimpleGUI : https://pypi.org/project/PySimpleGUI/
 # PySimpleGUI cookbook : https://pysimplegui.readthedocs.io/en/latest/cookbook/
 
-VER = "v1.4.0"
+VER = "v1.5.0"
 TITLE = "Dimmer Controller"
 BLOG_URL = "https://blog.naver.com/ic21107"
 GITHUB_URL = "https://github.com/pwnbit/Dimmer_controller"
@@ -41,7 +41,7 @@ def make_window():
         [gui.Text("Dimmer 밝기", size=(12, 1)),
          gui.Slider((0, 100), key='_SLIDER', default_value=0, orientation='h', size=(17, 20), enable_events=True,
                     disable_number_display=True, disabled=True),
-         gui.Text("0%", key="_BRIGHTNESS", size=(5, 1), pad=(6, 0))]
+         gui.Text("0%", key="_BRIGHTNESS", size=(12, 1), pad=(6, 0))]
     ]
 
     # section2 : 밝기 프리셋 및 타이머
@@ -82,7 +82,7 @@ class App:
         self.session = None
         self.connected = False
         self.scan_stop = None  # 검색 중일 때만 값이 있다.
-        self.shown_brightness = 0
+        self.slider_value = 0
 
     def run(self):
         while self.handle(*self.window.read()):
@@ -156,7 +156,7 @@ class App:
             self.session.close()
         self.session = None
         self.connected = False
-        self.show_brightness(0)
+        self.show_brightness(0, True)
         for key in CONTROLS:
             self.window[key].update(disabled=True)
         self.window['_CLOCK'].update("")
@@ -176,14 +176,13 @@ class App:
             # 비활성 상태의 슬라이더는 값이 바뀌지 않으므로 먼저 활성화한다.
             for key in CONTROLS:
                 self.window[key].update(disabled=False)
-            self.show_brightness(payload['brightness'])
+            self.show_brightness(payload['brightness'], payload['on'])
             self.window['_CLOCK'].update(payload['clock'])
             self.window['_TIMER'].update(payload['timers'] or EMPTY_TIMERS)
-        elif kind == 'brightness':
-            request, brightness = payload
+        elif kind == 'status':
             # 더 새로운 요청이 있으면 조작 중인 슬라이더를 되돌리지 않는다.
-            if request == session.latest_request:
-                self.show_brightness(brightness)
+            if payload['request'] == session.latest_request:
+                self.show_brightness(payload['brightness'], payload['on'], payload['target'])
         elif kind == 'clock':
             self.window['_CLOCK'].update(payload)
         elif kind == 'failed':
@@ -199,9 +198,20 @@ class App:
                 alert("장치에 연결할 수 없습니다. IP와 장치의 연결 상태를 확인 해주세요.")
 
     # 제어
-    def show_brightness(self, percent):
-        self.shown_brightness = percent
-        self.window['_BRIGHTNESS'].update(f"{percent}%")
+    def show_brightness(self, percent, on, target=None):
+        """글자는 현재 밝기를, 슬라이더는 목표 밝기를 나타낸다."""
+        if not on:
+            self.window['_BRIGHTNESS'].update("꺼짐")
+            self.move_slider(0)
+        elif target is None:
+            self.window['_BRIGHTNESS'].update(f"{percent}%")
+            self.move_slider(percent)
+        else:
+            self.window['_BRIGHTNESS'].update(f"{percent}% → {target}%")
+            self.move_slider(target)
+
+    def move_slider(self, percent):
+        self.slider_value = percent
         self.window['_SLIDER'].update(percent)
 
     def control(self, event, values):
@@ -212,8 +222,8 @@ class App:
             return
         if event == '_SLIDER':
             percent = int(values['_SLIDER'])
-            # 코드에서 슬라이더를 옮겨도 이벤트가 발생하므로 이미 표시한 값은 무시한다.
-            if percent == self.shown_brightness:
+            # 코드에서 슬라이더를 옮겨도 이벤트가 발생하므로 이미 반영한 값은 무시한다.
+            if percent == self.slider_value:
                 return
         elif event == '_APPLY':
             if not dimmer.is_number(values['_MANUAL']):
@@ -222,7 +232,7 @@ class App:
             percent = min(100, int(values['_MANUAL']))
         else:
             percent = int(event[1:])
-        self.show_brightness(percent)
+        self.move_slider(percent)
         self.session.set_brightness(percent)
 
     # 검색

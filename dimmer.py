@@ -12,6 +12,11 @@ import flux_led
 DISCOVERY_PORT = 48899
 DISCOVERY_MESSAGE = b'HF-A11ASSISTHREAD'
 
+# 어항 조명처럼 갑자기 밝아지면 안 되는 곳을 위해 FADE_INTERVAL초마다 1%씩만 바꾼다.
+FADE_INTERVAL = 0.5
+# 타이머나 다른 앱이 바꾼 상태를 확인하는 주기(초)
+POLL_INTERVAL = 5
+
 
 class DimmerError(Exception):
     """사용자에게 그대로 보여줄 수 있는 오류."""
@@ -66,7 +71,20 @@ class Dimmer:
         self._led.update_state()
         self._check_available()
 
+    def is_on(self):
+        return self._led.is_on
+
+    def turns_on_by_level(self):
+        """꺼진 상태에서 밝기를 바꾸면 켜지는 장치인지 여부."""
+        return not self._led.requires_turn_on
+
+    def read_output(self):
+        """장치에서 실제 출력 밝기를 새로 읽는다. 꺼져 있으면 0이다."""
+        self._refresh()
+        return self.brightness() if self.is_on() else 0
+
     def brightness(self):
+        """저장된 밝기. 꺼져 있어도 마지막 밝기를 돌려준다."""
         led = self._led
         if led.color_mode == 'DIM':
             level = led.raw_state.warm_white
@@ -136,8 +154,8 @@ class Session:
     """연결부터 해제까지 장치 통신을 전담하는 스레드.
 
     결과는 emit(session, kind, payload)로 알린다.
-      connected: {'brightness', 'clock', 'timers'}
-      brightness: (요청 번호, 실제 밝기)
+      connected: {'brightness', 'on', 'clock', 'timers'}
+      status: {'request', 'brightness', 'on', 'target'}, 밝기를 바꾸는 중이 아니면 target은 None
       clock: 시간
       failed: 예외 (이후 세션은 종료된다)
     """
@@ -154,6 +172,7 @@ class Session:
         self._thread.start()
 
     def set_brightness(self, percent):
+        """목표 밝기를 정한다. 장치는 현재 밝기에서 서서히 바뀐다."""
         self.latest_request += 1
         self._commands.put(('brightness', (self.latest_request, percent)))
 
@@ -171,15 +190,18 @@ class Session:
         if not self._closed.is_set():
             self._emit_callback(self, kind, payload)
 
-    def _next_commands(self):
+    def _next_commands(self, timeout):
         """쌓인 요청을 종류별로 마지막 것만 남긴다. 슬라이더 요청이 밀리지 않게 한다."""
-        commands = dict([self._commands.get()])
-        while True:
-            try:
-                kind, payload = self._commands.get_nowait()
-            except queue.Empty:
-                return commands
+        commands = {}
+        try:
+            kind, payload = self._commands.get(timeout=max(0, timeout))
             commands[kind] = payload
+            while True:
+                kind, payload = self._commands.get_nowait()
+                commands[kind] = payload
+        except queue.Empty:
+            pass
+        return commands
 
     def _run(self):
         dimmer = None
@@ -187,24 +209,57 @@ class Session:
             dimmer = Dimmer(self.ip)
             self._emit('connected', {
                 'brightness': dimmer.brightness(),
+                'on': dimmer.is_on(),
                 'clock': dimmer.clock(),
                 'timers': dimmer.timers(),
             })
-            while not self._closed.is_set():
-                commands = self._next_commands()
-                if self._closed.is_set():
-                    break
-                if 'brightness' in commands:
-                    request, percent = commands['brightness']
-                    self._emit('brightness', (request, dimmer.set_brightness(percent)))
-                if 'clock' in commands:
-                    self._emit('clock', dimmer.sync_clock())
+            self._control(dimmer)
         except Exception as e:
             traceback.print_exc()
             self._emit('failed', e)
         finally:
             if dimmer:
                 dimmer.close()
+
+    def _control(self, dimmer):
+        request = 0
+        target = None  # 밝기를 바꾸는 중일 때만 값이 있다.
+        position = 0
+        next_step = time.monotonic()
+        next_poll = next_step + POLL_INTERVAL
+
+        def emit_status(brightness, on):
+            self._emit('status', {'request': request, 'brightness': brightness, 'on': on, 'target': target})
+
+        while not self._closed.is_set():
+            deadline = next_poll if target is None else next_step
+            commands = self._next_commands(deadline - time.monotonic())
+            if self._closed.is_set():
+                break
+            if 'clock' in commands:
+                self._emit('clock', dimmer.sync_clock())
+            if 'brightness' in commands:
+                if target is None:
+                    position = dimmer.read_output()
+                request, target = commands['brightness']
+
+            now = time.monotonic()
+            if target is not None and now >= next_step:
+                on = dimmer.is_on()
+                if position != target:
+                    position += 1 if target > position else -1
+                    dimmer.set_brightness(position)
+                    next_step = time.monotonic() + FADE_INTERVAL
+                    # 켜진 직후에는 장치가 아직 꺼짐으로 응답할 수 있다.
+                    on = dimmer.is_on() or dimmer.turns_on_by_level()
+                if position == target or not on:
+                    target = None
+                    next_poll = time.monotonic() + POLL_INTERVAL
+                emit_status(position, on)
+            elif target is None and now >= next_poll:
+                brightness = dimmer.read_output()
+                next_poll = time.monotonic() + POLL_INTERVAL
+                emit_status(brightness, dimmer.is_on())
 
 
 def local_hosts():

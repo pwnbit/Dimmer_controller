@@ -2,6 +2,7 @@
 import contextlib
 import importlib.util
 import io
+import os
 import pathlib
 import time
 import unittest
@@ -9,7 +10,8 @@ from unittest import mock
 
 from tests.fake_device import FakeDevice, FakeDiscovery
 
-IP = '127.0.0.22'
+# 테스트를 여러 프로세스로 동시에 실행해도 겹치지 않게 한다.
+IP = f'127.0.1.{os.getpid() // 4 % 250 + 1}'
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location('dimmer_controller', ROOT / 'dimmer controller.py')
 main = importlib.util.module_from_spec(spec)
@@ -22,6 +24,10 @@ class GuiTest(unittest.TestCase):
         patcher = mock.patch.object(main, 'alert', self.alerts.append)
         patcher.start()
         self.addCleanup(patcher.stop)
+        for name, value in (('FADE_INTERVAL', 0.01), ('POLL_INTERVAL', 0.3)):
+            patcher = mock.patch.object(main.dimmer, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.device = FakeDevice(IP, 0x21, [128, 0, 0, 0, 0])
         self.addCleanup(self.device.close)
         self.app = main.App()
@@ -66,7 +72,7 @@ class GuiTest(unittest.TestCase):
         self.pump(lambda: self.device.raw[0] == 51)
         self.settle()
         self.assertEqual(self.slider(), 20)
-        self.assertEqual(len(self.device.writes), 1)
+        self.assertEqual(len(self.device.writes), 30)
 
         self.window['_SLIDER'].widget.set(70)
         self.pump(lambda: self.device.raw[0] == 178)
@@ -95,6 +101,20 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(self.state('_CONNECT'), 'normal')
         self.app.handle('_DEVICE', {'_DEVICE': ['10.0.0.1']})
         self.assertEqual(self.window['_IP'].get(), '10.0.0.1')
+
+    def test_off_and_fading_display(self):
+        self.device.on = False
+        self.connect()
+        self.assertEqual((self.window['_BRIGHTNESS'].get(), self.slider()), ('꺼짐', 0))
+        self.device.on = True
+        self.pump(lambda: self.window['_BRIGHTNESS'].get() == '50%')
+        self.assertEqual(self.slider(), 50)
+        self.settle()
+        self.assertEqual(self.device.writes, [], '상태 표시만으로 밝기를 바꾸면 안 된다')
+        self.click('_60')
+        self.pump(lambda: self.window['_BRIGHTNESS'].get() == '55% → 60%')
+        self.assertEqual(self.slider(), 60)
+        self.pump(lambda: self.window['_BRIGHTNESS'].get() == '60%')
 
     def test_lost_device_does_not_block_window(self):
         self.connect()
@@ -126,16 +146,16 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(self.state('_CONNECT'), 'normal')
 
     def test_scan(self):
-        server = FakeDiscovery('127.0.0.31')
+        server = FakeDiscovery('127.0.2.31')
         self.addCleanup(server.close)
-        hosts = [f'127.0.0.{i}' for i in range(1, 255)]
+        hosts = [f'127.0.2.{i}' for i in range(1, 255)]
         with mock.patch.object(main.dimmer, 'local_hosts', return_value=hosts):
             for _ in range(2):  # 한 번 더 눌러 바로 다시 검색할 수 있어야 한다.
                 self.click('_SCAN')
                 self.assertEqual(self.window['_SCAN'].get_text(), 'Cancel')
                 self.pump(lambda: self.app.scan_stop is None)
                 self.assertEqual(self.window['_SCAN'].get_text(), 'Scan')
-                self.assertEqual(self.window['_DEVICE'].get_list_values(), ['127.0.0.31'])
+                self.assertEqual(self.window['_DEVICE'].get_list_values(), ['127.0.2.31'])
                 self.assertEqual(self.window['_PG'].get(), '100%')
             self.click('_SCAN')
             self.click('_SCAN')

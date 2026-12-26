@@ -11,13 +11,14 @@ def checksum(data):
 class FakeDevice:
     """raw: 장치가 가진 원본 채널 값 [r, g, b, w, cw]."""
 
-    def __init__(self, ip, model, raw, mode=0, version=1, nine_byte=False):
+    def __init__(self, ip, model, raw, mode=0, version=1, nine_byte=False, on=True):
         self.ip = ip
         self.model = model
         self.raw = list(raw)
         self.mode = mode or model
         self.version = version
         self.nine_byte = nine_byte
+        self.on = on
         self.silent = False
         self.writes = []
         self.clock_set = 0
@@ -47,9 +48,11 @@ class FakeDevice:
     def reply(self, data):
         if data[:3] == b'\x81\x8a\x8b':
             r, g, b, w, cw = self.raw
-            return checksum([0x81, self.model, 0x23, 0x61, self.mode, 0x10, r, g, b, w, self.version, cw, 0xF0])
+            return checksum([0x81, self.model, 0x23 if self.on else 0x24, 0x61, self.mode, 0x10, r, g, b, w, self.version, cw, 0xF0])
         if data[0] == 0x31:
             self.writes.append(bytes(data))
+            if self.version >= 2:  # 단색 디머는 v2부터 밝기를 바꾸면 켜진다.
+                self.on = True
             if self.nine_byte:
                 r, g, b, w, cw, write_mode = data[1:7]
             else:

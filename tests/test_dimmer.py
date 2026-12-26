@@ -109,24 +109,107 @@ class DeviceTest(unittest.TestCase):
 
 
 class SessionTest(unittest.TestCase):
-    def setUp(self):
-        self.device = FakeDevice(IP, 0x21, [128, 0, 0, 0, 0])
+    def start(self, raw=128, interval=0.0, poll=60, **kwargs):
+        for name, value in (('FADE_INTERVAL', interval), ('POLL_INTERVAL', poll)):
+            patcher = mock.patch.object(dimmer, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.device = FakeDevice(IP, 0x41, [raw, 0, 0, 0, 0], **kwargs)
         self.addCleanup(self.device.close)
         self.events = queue.Queue()
         self.session = dimmer.Session(IP, lambda s, kind, payload: self.events.put((kind, payload)))
+        self.addCleanup(self.session.join, 5)
         self.addCleanup(self.session.close)
-
-    def test_burst_is_coalesced(self):
-        for percent in range(1, 81):
-            self.session.set_brightness(percent)
         self.session.start()
-        self.assertEqual(self.events.get(timeout=5)[0], 'connected')
-        self.assertEqual(self.events.get(timeout=5), ('brightness', (80, 80)))
-        self.assertEqual(len(self.device.writes), 1)
+        kind, payload = self.events.get(timeout=5)
+        self.assertEqual(kind, 'connected')
+        return payload
+
+    def finish(self):
+        while True:
+            kind, status = self.events.get(timeout=20)
+            self.assertEqual(kind, 'status')
+            if status['target'] is None:
+                return status
+
+    def levels(self):
+        return [dimmer.byte_to_percent(write[1]) for write in self.device.writes]
+
+    def test_fades_one_percent_at_a_time(self):
+        self.start()
+        self.session.set_brightness(60)
+        self.assertEqual(self.finish()['brightness'], 60)
+        self.assertEqual(self.levels(), list(range(51, 61)))
+        self.session.set_brightness(55)
+        self.finish()
+        self.assertEqual(self.levels()[10:], [59, 58, 57, 56, 55])
+
+    def test_fade_speed(self):
+        self.start(interval=0.2)
+        start = time.monotonic()
+        self.session.set_brightness(56)
+        self.finish()
+        self.assertGreaterEqual(time.monotonic() - start, 1.0)
+
+    def test_off_light_starts_from_zero(self):
+        # 꺼진 장치에 80%가 저장되어 있어도 1%부터 켜져야 한다.
+        connected = self.start(raw=204, version=2, on=False)
+        self.assertEqual((connected['brightness'], connected['on']), (80, False))
+        self.session.set_brightness(0)
+        self.assertFalse(self.finish()['on'])
+        self.assertEqual(self.device.writes, [], '꺼진 조명에 0%를 보내 켜면 안 된다')
+        self.session.set_brightness(4)
+        self.assertTrue(self.finish()['on'])
+        self.assertEqual(self.levels(), [1, 2, 3, 4])
+
+    def test_light_that_stays_off(self):
+        self.start(raw=204, version=1, on=False)
+        self.session.set_brightness(50)
+        self.assertFalse(self.finish()['on'])
+        self.assertEqual(self.levels(), [1])
+
+    def test_new_target_continues_from_current(self):
+        self.start(interval=0.05)
+        self.session.set_brightness(100)
+        while self.events.get(timeout=5)[1]['brightness'] < 55:
+            pass
+        self.session.set_brightness(45)
+        while self.finish()['request'] != 2:
+            pass
+        levels = [50] + self.levels()
+        self.assertEqual(levels[-1], 45)
+        self.assertLess(max(levels), 60)
+        self.assertEqual({abs(a - b) for a, b in zip(levels, levels[1:])}, {1})
+
+    def test_close_stops_fade(self):
+        self.start(interval=0.05)
+        self.session.set_brightness(100)
+        self.events.get(timeout=5)
+        self.session.close()
+        self.session.join(5)
+        count = len(self.device.writes)
+        time.sleep(0.2)
+        self.assertEqual(len(self.device.writes), count)
+        self.assertLess(self.levels()[-1], 60)
+
+    def test_polls_external_changes(self):
+        self.start(poll=0.1)
+        self.device.raw[0] = 26
+        self.device.on = False
+        status = self.finish()
+        self.assertEqual((status['brightness'], status['on']), (0, False))
+        self.device.on = True
+        while not (status := self.finish())['on']:
+            pass
+        self.assertEqual(status['brightness'], 10)
+        # 외부에서 바뀐 밝기를 기준으로 시작한다.
+        self.session.set_brightness(12)
+        while self.finish()['request'] != 1:
+            pass
+        self.assertEqual(self.levels(), [11, 12])
 
     def test_lost_device_is_reported(self):
-        self.session.start()
-        self.events.get(timeout=5)
+        self.start()
         self.device.close()
         with contextlib.redirect_stderr(io.StringIO()):
             self.session.set_brightness(10)
@@ -134,10 +217,14 @@ class SessionTest(unittest.TestCase):
             self.session.join(5)
 
     def test_no_events_after_close(self):
-        self.session.close()
-        self.session.start()
-        self.session.join(5)
-        self.assertTrue(self.events.empty())
+        events = []
+        device = FakeDevice(IP, 0x41, [128, 0, 0, 0, 0])
+        self.addCleanup(device.close)
+        session = dimmer.Session(IP, lambda *args: events.append(args))
+        session.close()
+        session.start()
+        session.join(5)
+        self.assertEqual(events, [])
 
 
 class ScanTest(unittest.TestCase):
