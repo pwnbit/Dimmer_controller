@@ -14,6 +14,16 @@ Wifi LED Cotroller를 PC에서 제어하기 위한 Python 프로그램으로,
 ## 다운로드
 * [Github release](https://github.com/pwnbit/Dimmer_controller/releases)
 
+## 소스 실행
+Python 3.10 이상에서 실행합니다.
+```
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements-dev.txt
+.venv\Scripts\python "dimmer controller.py"
+```
+* 테스트: `.venv\Scripts\python -m unittest`
+* exe 빌드: `.venv\Scripts\pyinstaller "dimmer controller.spec"` (`dist` 폴더에 생성)
+
 ## 기능 소개
 #### 2021-03-05 v0.1
 * Wifi LED Controller 연결
@@ -55,3 +65,10 @@ Wifi LED Cotroller를 PC에서 제어하기 위한 Python 프로그램으로,
 * 인터페이스 수정
 * Wifi Dimmer 스캐닝 기능 추가
 * 기타 버그 수정
+
+#### 2026-12-26 v1.4.0
+* flux_led 1.2.0, PySimpleGUI 6.5 지원
+* 밝기 조절 시 기존 색상과 색온도 유지
+* 장치 통신을 별도 스레드로 분리하여 화면 멈춤 해결
+* 스캐닝 속도 개선 및 외부 서버 접속 제거
+* 통신 오류, 잘못된 입력으로 프로그램이 종료되던 문제 수정

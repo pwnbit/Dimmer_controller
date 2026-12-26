@@ -1,3 +1,8 @@
 /build/
+/dist/
+/.venv/
+__pycache__/
 /.idea/
+/*.iml
+/*.zip
 /build.bat
